@@ -72,6 +72,12 @@ class TransparentTitlebarTerminalWindow: TerminalWindow {
         // references changed (e.g. tabGroup is new).
         setupKVO()
 
+        // The sidebar drives tab switching now, so hide the native tab bar. This
+        // re-runs on every appearance sync (tab group changes, tab bar visibility
+        // changes, becoming main) since macOS recreates the tab bar view in several
+        // of those cases.
+        syncSidebarTabBarVisibility()
+
         if #available(macOS 26.0, *) {
             syncAppearanceTahoe(surfaceConfig)
         } else {
@@ -199,6 +205,28 @@ class TransparentTitlebarTerminalWindow: TerminalWindow {
             guard let lastSurfaceConfig else { return }
             self.syncAppearance(lastSurfaceConfig)
         }
+    }
+
+    // MARK: Sidebar Tab Bar Hiding
+
+    /// `UserDefaults` key gating tab bar hiding. Defaults to on. There's no public API to
+    /// hide `NSWindowTabGroup`'s tab bar (`isTabBarVisible` is read-only), so this works by
+    /// hiding the tab bar's own titlebar accessory view instead. If that ever misbehaves
+    /// after an OS update, flip this off (`defaults write com.mitchellh.ghostty
+    /// terminalSidebarHideTabBar -bool false`) to restore stock behavior without a rebuild.
+    private static let hideTabBarDefaultsKey = "terminalSidebarHideTabBar"
+
+    private var isSidebarHidingTabBar: Bool {
+        let defaults = UserDefaults.standard
+        guard defaults.object(forKey: Self.hideTabBarDefaultsKey) != nil else { return true }
+        return defaults.bool(forKey: Self.hideTabBarDefaultsKey)
+    }
+
+    private func syncSidebarTabBarVisibility() {
+        guard let tabBar = titlebarAccessoryViewControllers.first(where: { $0.identifier == Self.tabBarIdentifier }) else {
+            return
+        }
+        tabBar.view.isHidden = isSidebarHidingTabBar
     }
 
     // MARK: macOS 13 to 15

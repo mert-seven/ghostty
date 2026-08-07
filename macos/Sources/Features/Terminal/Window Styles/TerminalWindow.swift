@@ -65,6 +65,10 @@ class TerminalWindow: NSWindow {
             guard tabColor != oldValue else { return }
             tabColorIndicator.rootView = TabColorIndicatorView(tabColor: tabColor)
             invalidateRestorableState()
+
+            // Not a @Published property since TerminalWindow isn't an ObservableObject.
+            // The sidebar observes the controller, so nudge it manually here.
+            terminalController?.objectWillChange.send()
         }
     }
 
