@@ -99,7 +99,10 @@ class BaseTerminalController: NSWindowController,
 
     /// An override title for the tab/window set by the user via prompt_tab_title.
     /// When set, this takes precedence over the computed title from the terminal.
-    var titleOverride: String? {
+    ///
+    /// This is `@Published` so SwiftUI observers (e.g. the terminal sidebar) can react to
+    /// renames made from elsewhere, such as the native tab bar or AppleScript.
+    @Published var titleOverride: String? {
         didSet { applyTitleToWindow() }
     }
 

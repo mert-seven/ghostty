@@ -1,5 +1,6 @@
 import AppKit
 import SwiftUI
+import Combine
 import GhosttyKit
 
 /// The base class for all standalone, "normal" terminal windows. This sets the basic
@@ -37,6 +38,10 @@ class TerminalWindow: NSWindow {
     /// Sets up our tab context menu
     private var tabMenuObserver: NSObjectProtocol?
 
+    /// Re-hides the native tab bar if the sidebar tries to show it again (e.g. via the
+    /// "Show Tab Bar" menu command) while `macos-sidebar` is enabled for this window.
+    private var sidebarTabBarVisibilityObservation: NSKeyValueObservation?
+
     /// Handles inline tab title editing for this host window.
     private(set) lazy var tabTitleEditor = TabTitleEditor(
         hostWindow: self,
@@ -65,8 +70,15 @@ class TerminalWindow: NSWindow {
             guard tabColor != oldValue else { return }
             tabColorIndicator.rootView = TabColorIndicatorView(tabColor: tabColor)
             invalidateRestorableState()
+            tabColorDidChange.send(tabColor)
         }
     }
+
+    /// Publishes whenever `tabColor` changes, so SwiftUI observers that aren't already
+    /// observing this window directly (e.g. the terminal sidebar's per-controller model) can
+    /// react. `TerminalWindow` itself isn't an `ObservableObject` (see research.md decision
+    /// #10), so this is a small, additive Combine bridge rather than a parallel data model.
+    let tabColorDidChange = PassthroughSubject<TerminalTabColor, Never>()
 
     // MARK: NSWindow Overrides
 
@@ -108,6 +120,13 @@ class TerminalWindow: NSWindow {
 
         // Setup our initial config
         derivedConfig = .init(config)
+
+        // If the sidebar is enabled for this window, it replaces the native tab bar (FR-020),
+        // so hide it and keep it hidden even if something later tries to show it again (e.g.
+        // the "Show Tab Bar" menu command). See research.md decision #8.
+        if config.macosSidebarEnabled {
+            setupSidebarTabBarHiding()
+        }
 
         // If there is a hardcoded title in the configuration, we set that
         // immediately. Future `set_title` apprt actions will override this
@@ -172,6 +191,26 @@ class TerminalWindow: NSWindow {
 
         // Get our saved level
         level = UserDefaults.ghostty.value(forKey: Self.defaultLevelKey) as? NSWindow.Level ?? .normal
+    }
+
+    /// Hides the native tab bar for this window and reinforces that it stays hidden.
+    /// `isTabBarVisible` is get-only, so we can't assign it directly — instead we read it to
+    /// decide whether `toggleTabBar(_:)` (the same action the native "Show/Hide Tab Bar" menu
+    /// item invokes) needs to be called to hide it.
+    private func setupSidebarTabBarHiding() {
+        hideTabBarIfVisible()
+        sidebarTabBarVisibilityObservation = tabGroup?.observe(
+            \.isTabBarVisible,
+             options: [.new]
+        ) { [weak self] _, change in
+            guard change.newValue == true else { return }
+            self?.hideTabBarIfVisible()
+        }
+    }
+
+    private func hideTabBarIfVisible() {
+        guard tabGroup?.isTabBarVisible == true else { return }
+        toggleTabBar(nil)
     }
 
     // Both of these must be true for windows without decorations to be able to

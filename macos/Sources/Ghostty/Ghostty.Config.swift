@@ -389,6 +389,17 @@ extension Ghostty {
             return MacOSTitlebarProxyIcon(rawValue: str) ?? defaultValue
         }
 
+        /// Whether terminal windows should show the sidebar (in place of the native
+        /// tab bar) that lists open tabs and, for split tabs, their panes.
+        /// See `macos-sidebar` in the core config.
+        var macosSidebarEnabled: Bool {
+            guard let config = self.config else { return false }
+            var v = false
+            let key = "macos-sidebar"
+            _ = ghostty_config_get(config, &v, key, UInt(key.lengthOfBytes(using: .utf8)))
+            return v
+        }
+
         var macosDockDropBehavior: MacDockDropBehavior {
             let defaultValue = MacDockDropBehavior.new_tab
             guard let config = self.config else { return defaultValue }

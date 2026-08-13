@@ -76,6 +76,12 @@ final class TerminalRestorableState: TerminalRestorable {
     var titleOverride: String? {
         internalState.titleOverride
     }
+    var sidebarWidth: Double? {
+        internalState.sidebarWidth
+    }
+    var sidebarCollapsed: Bool? {
+        internalState.sidebarCollapsed
+    }
 
     /// Internal State we use to perform unit tests
     ///
@@ -170,6 +176,16 @@ class TerminalWindowRestoration: NSObject, NSWindowRestoration {
 
         // Restore the tab title override
         c.titleOverride = state.titleOverride
+
+        // Restore the sidebar's width/collapsed state. Both are optional so that state saved
+        // before this feature existed (no fields present) restores to the defaults already
+        // set on TerminalController (expanded, default width).
+        if let sidebarWidth = state.sidebarWidth {
+            c.sidebarWidth = sidebarWidth
+        }
+        if let sidebarCollapsed = state.sidebarCollapsed {
+            c.sidebarCollapsed = sidebarCollapsed
+        }
 
         // Setup our restored state on the controller
         // Find the focused surface in surfaceTree

@@ -15,6 +15,13 @@ extension TerminalRestorableState {
         let effectiveFullscreenMode: FullscreenMode?
         let tabColor: TerminalTabColor?
         let titleOverride: String?
+
+        // MARK: - Version 8
+        /// The sidebar's last user-chosen width in points. `nil` means "use the default width"
+        /// — this keeps state saved before the sidebar feature existed restoring cleanly.
+        let sidebarWidth: Double?
+        /// Whether the sidebar was collapsed. `nil` means "expanded" (the default).
+        let sidebarCollapsed: Bool?
     }
 }
 
@@ -26,6 +33,8 @@ extension TerminalRestorableState.InternalState where ViewType == Ghostty.Surfac
             effectiveFullscreenMode: controller.fullscreenStyle?.fullscreenMode,
             tabColor: (controller.window as? TerminalWindow)?.tabColor,
             titleOverride: controller.titleOverride,
+            sidebarWidth: controller.sidebarWidth,
+            sidebarCollapsed: controller.sidebarCollapsed,
         )
     }
 }

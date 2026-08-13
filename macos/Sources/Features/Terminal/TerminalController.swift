@@ -61,6 +61,29 @@ class TerminalController: BaseTerminalController, TabGroupCloseCoordinator.Contr
     /// The notification cancellable for focused surface property changes.
     private var surfaceAppearanceCancellables: Set<AnyCancellable> = []
 
+    /// The sidebar's row-list view model for this window. Only ever shown/used when the
+    /// sidebar is enabled (see `Ghostty.Config.macosSidebarEnabled`), but harmless to create
+    /// unconditionally since it does no work until observed.
+    private(set) lazy var sidebarModel = TerminalSidebarModel(host: self)
+
+    /// The sidebar's last-known width in points, persisted via window restoration (see
+    /// TerminalRestorableState+InteralState.swift). Clamped to the sidebar's min/max when
+    /// applied (FR-017).
+    @Published var sidebarWidth: Double = Double(TerminalSidebarView.defaultWidth) {
+        didSet {
+            guard sidebarWidth != oldValue else { return }
+            window?.invalidateRestorableState()
+        }
+    }
+
+    /// Whether the sidebar is currently collapsed, persisted via window restoration.
+    @Published var sidebarCollapsed: Bool = false {
+        didSet {
+            guard sidebarCollapsed != oldValue else { return }
+            window?.invalidateRestorableState()
+        }
+    }
+
     init(_ ghostty: Ghostty.App,
          withBaseConfig base: Ghostty.SurfaceConfiguration? = nil,
          withSurfaceTree tree: SplitTree<Ghostty.SurfaceView>? = nil,
@@ -1083,9 +1106,24 @@ class TerminalController: BaseTerminalController, TabGroupCloseCoordinator.Contr
             focusedSurface = view
         }
 
-        // Initialize our content view to the SwiftUI root
-        let container = TerminalViewContainer {
-            TerminalView(ghostty: ghostty, viewModel: self, delegate: self)
+        // Initialize our content view to the SwiftUI root. When the sidebar is enabled
+        // (macos-sidebar), it replaces the native tab bar (see TerminalWindow.swift) and is
+        // composed alongside the terminal content via NavigationSplitView; otherwise the
+        // content is completely unchanged from before this feature existed (FR-022).
+        let container: TerminalViewContainer
+        if config.macosSidebarEnabled {
+            container = TerminalViewContainer {
+                TerminalSplitContainerView(
+                    ghostty: ghostty,
+                    controller: self,
+                    delegate: self,
+                    sidebarModel: sidebarModel
+                )
+            }
+        } else {
+            container = TerminalViewContainer {
+                TerminalView(ghostty: ghostty, viewModel: self, delegate: self)
+            }
         }
 
         // Set the initial content size on the container so that
@@ -1204,6 +1242,14 @@ class TerminalController: BaseTerminalController, TabGroupCloseCoordinator.Contr
         super.windowWillClose(notification)
         cancelPendingInitialPresentation()
         self.relabelTabs()
+
+        // Break the sidebar model's back-reference to this controller (see
+        // `TerminalSidebarModel.invalidate`) so it can deallocate normally. Guarded on
+        // `derivedConfig.macosSidebarEnabled` to avoid force-instantiating the lazy
+        // `sidebarModel` for the common case where this window never used it.
+        if derivedConfig.macosSidebarEnabled {
+            sidebarModel.invalidate()
+        }
 
         // If we remove a window, we reset the cascade point to the key window so that
         // the next window cascade's from that one.
@@ -1412,6 +1458,12 @@ class TerminalController: BaseTerminalController, TabGroupCloseCoordinator.Contr
         ghostty.toggleTerminalInspector(surface: surface)
     }
 
+    /// Collapses/expands the sidebar. Only meaningful for windows where the sidebar is
+    /// enabled (see `Ghostty.Config.macosSidebarEnabled`); see `validateMenuItem` below.
+    @IBAction func toggleSidebar(_ sender: Any?) {
+        sidebarCollapsed.toggle()
+    }
+
     // MARK: - TerminalViewDelegate
 
     override func focusedSurfaceDidChange(to: Ghostty.SurfaceView?) {
@@ -1614,6 +1666,7 @@ class TerminalController: BaseTerminalController, TabGroupCloseCoordinator.Contr
         let backgroundColor: Color
         let macosWindowButtons: Ghostty.MacOSWindowButtons
         let macosTitlebarStyle: Ghostty.Config.MacOSTitlebarStyle
+        let macosSidebarEnabled: Bool
         let maximize: Bool
         let windowPositionX: Int16?
         let windowPositionY: Int16?
@@ -1622,6 +1675,7 @@ class TerminalController: BaseTerminalController, TabGroupCloseCoordinator.Contr
             self.backgroundColor = Color(NSColor.windowBackgroundColor)
             self.macosWindowButtons = .visible
             self.macosTitlebarStyle = .default
+            self.macosSidebarEnabled = false
             self.maximize = false
             self.windowPositionX = nil
             self.windowPositionY = nil
@@ -1631,6 +1685,7 @@ class TerminalController: BaseTerminalController, TabGroupCloseCoordinator.Contr
             self.backgroundColor = config.backgroundColor
             self.macosWindowButtons = config.macosWindowButtons
             self.macosTitlebarStyle = config.macosTitlebarStyle
+            self.macosSidebarEnabled = config.macosSidebarEnabled
             self.maximize = config.maximize
             self.windowPositionX = config.windowPositionX
             self.windowPositionY = config.windowPositionY
@@ -1643,6 +1698,9 @@ class TerminalController: BaseTerminalController, TabGroupCloseCoordinator.Contr
 extension TerminalController {
     override func validateMenuItem(_ item: NSMenuItem) -> Bool {
         switch item.action {
+        case #selector(toggleSidebar):
+            return derivedConfig.macosSidebarEnabled
+
         case #selector(closeTabsOnTheRight):
             guard let window, let tabGroup = window.tabGroup else { return false }
             guard let currentIndex = tabGroup.windows.firstIndex(of: window) else { return false }
@@ -1722,6 +1780,44 @@ extension TerminalController {
             return .contentIntrinsicSize
         } else {
             return nil
+        }
+    }
+}
+
+// MARK: - Sidebar
+
+/// Composes the terminal sidebar alongside the existing terminal content via
+/// `NavigationSplitView`, used in place of a bare `TerminalView` when the sidebar is enabled
+/// (see `Ghostty.Config.macosSidebarEnabled`). This is its own `View` (rather than being
+/// built inline in a closure) so that it observes `controller` directly — this keeps
+/// `sidebarWidth`/`sidebarCollapsed` reactive to changes made after the window first loads,
+/// such as values applied during window restoration.
+private struct TerminalSplitContainerView: View {
+    @ObservedObject var ghostty: Ghostty.App
+    @ObservedObject var controller: TerminalController
+    weak var delegate: (any TerminalViewDelegate)?
+    @ObservedObject var sidebarModel: TerminalSidebarModel
+
+    private var columnVisibility: Binding<NavigationSplitViewVisibility> {
+        Binding(
+            get: { controller.sidebarCollapsed ? .detailOnly : .all },
+            set: { controller.sidebarCollapsed = $0 == .detailOnly }
+        )
+    }
+
+    var body: some View {
+        NavigationSplitView(columnVisibility: columnVisibility) {
+            TerminalSidebarView(
+                model: sidebarModel,
+                onWidthChange: { controller.sidebarWidth = $0 }
+            )
+            .navigationSplitViewColumnWidth(
+                min: TerminalSidebarView.minWidth,
+                ideal: CGFloat(controller.sidebarWidth),
+                max: TerminalSidebarView.maxWidth
+            )
+        } detail: {
+            TerminalView(ghostty: ghostty, viewModel: controller, delegate: delegate)
         }
     }
 }

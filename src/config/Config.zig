@@ -3353,6 +3353,20 @@ keybind: Keybinds = .{},
 /// Changing this option at runtime only applies to new windows.
 @"macos-titlebar-style": MacTitlebarStyle = .transparent,
 
+/// If true, terminal windows show a resizable, collapsible sidebar listing
+/// that window's open tabs (and, for split tabs, their panes) in place of
+/// the native macOS tab bar.
+///
+/// Each row shows the tab's title (or custom name, if renamed) and its
+/// assigned tab color, if any. Clicking a row switches to that tab; clicking
+/// a nested pane row focuses that specific pane. Rows for tabs or panes that
+/// are not focused show a small indicator when they need attention (the same
+/// signal that drives the terminal bell today).
+///
+/// The default value is false. Changing this option at runtime only applies
+/// to new windows.
+@"macos-sidebar": bool = false,
+
 /// Whether the proxy icon in the macOS titlebar is visible. The proxy icon
 /// is the icon that represents the folder of the current working directory.
 /// You can see this very clearly in the macOS built-in Terminal.app
@@ -10981,6 +10995,29 @@ test "scrollback limits" {
         std.math.maxInt(usize),
         cfg.@"scrollback-limit-lines".value,
     );
+}
+
+test "macos-sidebar" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+
+    var cfg = try Config.default(alloc);
+    defer cfg.deinit();
+
+    // Default is off, so behavior is unchanged for windows that don't opt in (FR-022).
+    try testing.expectEqual(false, cfg.@"macos-sidebar");
+
+    var enable_it: TestIterator = .{ .data = &.{
+        "--macos-sidebar=true",
+    } };
+    try cfg.loadIter(alloc, &enable_it);
+    try testing.expectEqual(true, cfg.@"macos-sidebar");
+
+    var disable_it: TestIterator = .{ .data = &.{
+        "--macos-sidebar=false",
+    } };
+    try cfg.loadIter(alloc, &disable_it);
+    try testing.expectEqual(false, cfg.@"macos-sidebar");
 }
 
 test "compatibility: scrollback-limit renamed to bytes" {

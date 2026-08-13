@@ -58,6 +58,8 @@ struct TerminalRestorableTests {
         #expect(v5.effectiveFullscreenMode == nil)
         #expect(v5.tabColor == nil)
         #expect(v5.titleOverride == nil)
+        #expect(v5.sidebarWidth == nil)
+        #expect(v5.sidebarCollapsed == nil)
         #expect(v5.surfaceTree.contains(where: { $0.id.uuidString == "926F3F2A-824C-40C9-87CA-2CDCA4E11049" }))
         #expect(v5.surfaceTree.contains(where: { $0.id.uuidString == "AC5E829B-85FD-4C69-B196-2EE469C72A90" }))
 
@@ -81,6 +83,8 @@ struct TerminalRestorableTests {
         #expect(v7.effectiveFullscreenMode == .native)
         #expect(v7.tabColor == .green)
         #expect(v7.titleOverride == "1.3.0")
+        #expect(v7.sidebarWidth == nil)
+        #expect(v7.sidebarCollapsed == nil)
         #expect(v7.surfaceTree.contains(where: { $0.id.uuidString == "5D580A7A-81EA-47C6-BB9A-AD4B1783E478" }))
         #expect(v7.surfaceTree.contains(where: { $0.id.uuidString == "96EA1189-7482-41BC-A6CD-26E5190E4BFA" }))
 
@@ -106,8 +110,57 @@ struct TerminalRestorableTests {
         #expect(v7Generic.effectiveFullscreenMode == .native)
         #expect(v7Generic.tabColor == .green)
         #expect(v7Generic.titleOverride == "tip")
+        #expect(v7Generic.sidebarWidth == nil)
+        #expect(v7Generic.sidebarCollapsed == nil)
         #expect(v7Generic.surfaceTree.contains(where: { $0.id.uuidString == "953CE952-D91D-4D36-AC72-9D0F1F6BCE73" }))
         #expect(v7Generic.surfaceTree.contains(where: { $0.id.uuidString == "D3223569-2E01-4BC5-9DB2-DBFC3AFF46D1" }))
+    }
+
+    // MARK: - Sidebar (Version 8)
+
+    /// A stand-in for `InternalState` as it existed before the sidebar feature added
+    /// `sidebarWidth`/`sidebarCollapsed`, used to prove old saved state without those keys
+    /// still decodes cleanly into the current type.
+    private struct LegacyInternalStateV7: Encodable {
+        let focusedSurface: String?
+        let surfaceTree: SplitTree<MockView>
+        let effectiveFullscreenMode: FullscreenMode?
+        let tabColor: TerminalTabColor?
+        let titleOverride: String?
+    }
+
+    @Test func sidebarWidthAndCollapsedRoundTrip() throws {
+        let original = TerminalRestorableState.InternalState<MockView>(
+            focusedSurface: nil,
+            surfaceTree: SplitTree<MockView>(view: MockView()),
+            effectiveFullscreenMode: nil,
+            tabColor: nil,
+            titleOverride: nil,
+            sidebarWidth: 275,
+            sidebarCollapsed: true,
+        )
+
+        let data = try JSONEncoder().encode(original)
+        let decoded = try JSONDecoder().decode(TerminalRestorableState.InternalState<MockView>.self, from: data)
+
+        #expect(decoded.sidebarWidth == 275)
+        #expect(decoded.sidebarCollapsed == true)
+    }
+
+    @Test func sidebarWidthAndCollapsedDefaultToNilWhenMissing() throws {
+        let legacy = LegacyInternalStateV7(
+            focusedSurface: nil,
+            surfaceTree: SplitTree<MockView>(view: MockView()),
+            effectiveFullscreenMode: nil,
+            tabColor: nil,
+            titleOverride: nil
+        )
+
+        let data = try JSONEncoder().encode(legacy)
+        let decoded = try JSONDecoder().decode(TerminalRestorableState.InternalState<MockView>.self, from: data)
+
+        #expect(decoded.sidebarWidth == nil)
+        #expect(decoded.sidebarCollapsed == nil)
     }
 }
 
