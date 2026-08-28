@@ -97,6 +97,10 @@ class BaseTerminalController: NSWindowController,
     /// Cancellable for aggregating bell state across all surfaces in this controller.
     private var bellStateCancellable: AnyCancellable?
 
+    /// Stable identity for this controller, used to encode/look it up via `Transferable` for
+    /// sidebar tab drag-and-drop (see `TerminalController+Transferable.swift`).
+    let id = UUID()
+
     /// An override title for the tab/window set by the user via prompt_tab_title.
     /// When set, this takes precedence over the computed title from the terminal.
     ///

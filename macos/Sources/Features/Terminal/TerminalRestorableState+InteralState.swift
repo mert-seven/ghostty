@@ -22,6 +22,15 @@ extension TerminalRestorableState {
         let sidebarWidth: Double?
         /// Whether the sidebar was collapsed. `nil` means "expanded" (the default).
         let sidebarCollapsed: Bool?
+
+        // MARK: - Version 9
+        /// This tab's sidebar folder, if any. `nil` means ungrouped, including all state saved
+        /// before this feature existed.
+        let folderID: UUID?
+        /// A full snapshot of this tab group's folder registry, redundantly copied per window
+        /// like every other field here (see `TerminalSidebarFolderStore`). `nil` means state
+        /// saved before this feature existed; `[]` means the feature existed with zero folders.
+        let folderRecords: [FolderRecord]?
     }
 }
 
@@ -35,6 +44,8 @@ extension TerminalRestorableState.InternalState where ViewType == Ghostty.Surfac
             titleOverride: controller.titleOverride,
             sidebarWidth: controller.sidebarWidth,
             sidebarCollapsed: controller.sidebarCollapsed,
+            folderID: controller.folderID,
+            folderRecords: controller.folderStore.records,
         )
     }
 }

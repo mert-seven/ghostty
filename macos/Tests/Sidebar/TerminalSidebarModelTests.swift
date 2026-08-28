@@ -79,4 +79,45 @@ struct TerminalSidebarModelTests {
     @Test func paneTitleFallsBackToUntitledWhenEmpty() {
         #expect(TerminalSidebarModel.resolvePaneTitle(liveTitle: "") == "Untitled")
     }
+
+    // MARK: - Folder partitioning (Sidebar Folders feature)
+    //
+    // `partition` is the only real logic in folder grouping, deliberately extracted to operate
+    // on bare indices/ids rather than `Row`/`TerminalController` so it's directly testable —
+    // see its doc comment in TerminalSidebarModel.swift.
+
+    @Test func partitionGroupsTabsByMatchingFolderIDPreservingOrder() {
+        let folderA = UUID()
+        let folderB = UUID()
+        let result = TerminalSidebarModel.partition(
+            folderIDs: [folderA, folderB],
+            tabFolderIDs: [folderA, nil, folderB, folderA]
+        )
+        #expect(result.byFolder[folderA] == [0, 3])
+        #expect(result.byFolder[folderB] == [2])
+        #expect(result.ungrouped == [1])
+    }
+
+    @Test func partitionTreatsNilFolderIDAsUngrouped() {
+        let result = TerminalSidebarModel.partition(folderIDs: [UUID()], tabFolderIDs: [nil])
+        #expect(result.byFolder.isEmpty)
+        #expect(result.ungrouped == [0])
+    }
+
+    /// A tab's `folderID` can point at a folder deleted from another sibling window moments
+    /// ago. That tab must be treated as ungrouped, not dropped.
+    @Test func partitionTreatsOrphanedFolderIDAsUngrouped() {
+        let known = UUID()
+        let deleted = UUID()
+        let result = TerminalSidebarModel.partition(folderIDs: [known], tabFolderIDs: [deleted, known])
+        #expect(result.byFolder[known] == [1])
+        #expect(result.byFolder[deleted] == nil)
+        #expect(result.ungrouped == [0])
+    }
+
+    @Test func partitionWithNoFoldersUngroupsEverything() {
+        let result = TerminalSidebarModel.partition(folderIDs: [], tabFolderIDs: [UUID(), nil])
+        #expect(result.byFolder.isEmpty)
+        #expect(result.ungrouped == [0, 1])
+    }
 }

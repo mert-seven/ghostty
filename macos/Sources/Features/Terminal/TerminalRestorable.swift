@@ -82,6 +82,12 @@ final class TerminalRestorableState: TerminalRestorable {
     var sidebarCollapsed: Bool? {
         internalState.sidebarCollapsed
     }
+    var folderID: UUID? {
+        internalState.folderID
+    }
+    var folderRecords: [FolderRecord]? {
+        internalState.folderRecords
+    }
 
     /// Internal State we use to perform unit tests
     ///
@@ -185,6 +191,15 @@ class TerminalWindowRestoration: NSObject, NSWindowRestoration {
         }
         if let sidebarCollapsed = state.sidebarCollapsed {
             c.sidebarCollapsed = sidebarCollapsed
+        }
+
+        // Restore this tab's folder membership and the tab group's folder registry. The
+        // registry is seeded directly (bypassing canonical redirection) since the tab group
+        // hasn't fully reattached yet; `startObservingTabGroup` self-heals any transient
+        // disagreement between sibling windows once it has.
+        c.folderID = state.folderID
+        if let folderRecords = state.folderRecords {
+            c.folderStore.seed(with: folderRecords)
         }
 
         // Setup our restored state on the controller
