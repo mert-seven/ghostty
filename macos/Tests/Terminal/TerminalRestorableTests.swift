@@ -138,6 +138,8 @@ struct TerminalRestorableTests {
             titleOverride: nil,
             sidebarWidth: 275,
             sidebarCollapsed: true,
+            folderID: nil,
+            folderRecords: nil,
         )
 
         let data = try JSONEncoder().encode(original)
@@ -161,6 +163,61 @@ struct TerminalRestorableTests {
 
         #expect(decoded.sidebarWidth == nil)
         #expect(decoded.sidebarCollapsed == nil)
+    }
+
+    // MARK: - Sidebar Folders (Version 9)
+
+    /// A stand-in for `InternalState` as it existed before the sidebar folders feature added
+    /// `folderID`/`folderRecords`, used to prove old saved state without those keys still
+    /// decodes cleanly into the current type.
+    private struct LegacyInternalStateV8: Encodable {
+        let focusedSurface: String?
+        let surfaceTree: SplitTree<MockView>
+        let effectiveFullscreenMode: FullscreenMode?
+        let tabColor: TerminalTabColor?
+        let titleOverride: String?
+        let sidebarWidth: Double?
+        let sidebarCollapsed: Bool?
+    }
+
+    @Test func folderIDAndFolderRecordsRoundTrip() throws {
+        let folderID = UUID()
+        let records = [FolderRecord(id: folderID, title: "Work", isCollapsed: true)]
+        let original = TerminalRestorableState.InternalState<MockView>(
+            focusedSurface: nil,
+            surfaceTree: SplitTree<MockView>(view: MockView()),
+            effectiveFullscreenMode: nil,
+            tabColor: nil,
+            titleOverride: nil,
+            sidebarWidth: nil,
+            sidebarCollapsed: nil,
+            folderID: folderID,
+            folderRecords: records,
+        )
+
+        let data = try JSONEncoder().encode(original)
+        let decoded = try JSONDecoder().decode(TerminalRestorableState.InternalState<MockView>.self, from: data)
+
+        #expect(decoded.folderID == folderID)
+        #expect(decoded.folderRecords == records)
+    }
+
+    @Test func folderIDAndFolderRecordsDefaultToNilWhenMissing() throws {
+        let legacy = LegacyInternalStateV8(
+            focusedSurface: nil,
+            surfaceTree: SplitTree<MockView>(view: MockView()),
+            effectiveFullscreenMode: nil,
+            tabColor: nil,
+            titleOverride: nil,
+            sidebarWidth: 275,
+            sidebarCollapsed: true
+        )
+
+        let data = try JSONEncoder().encode(legacy)
+        let decoded = try JSONDecoder().decode(TerminalRestorableState.InternalState<MockView>.self, from: data)
+
+        #expect(decoded.folderID == nil)
+        #expect(decoded.folderRecords == nil)
     }
 }
 

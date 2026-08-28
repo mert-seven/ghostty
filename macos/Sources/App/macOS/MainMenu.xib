@@ -372,8 +372,7 @@
                                 </connections>
                             </menuItem>
                             <menuItem isSeparatorItem="YES" id="gst-sdb-sep"/>
-                            <menuItem title="Toggle Sidebar" id="gst-sdb-itm">
-                                <modifierMask key="keyEquivalentModifierMask"/>
+                            <menuItem title="Toggle Sidebar" keyEquivalent="b" id="gst-sdb-itm">
                                 <connections>
                                     <action selector="toggleSidebar:" target="-1" id="gst-sdb-act"/>
                                 </connections>

@@ -21,31 +21,37 @@ struct TerminalSidebarView: View {
     @FocusState private var sidebarFocused: Bool
 
     var body: some View {
-        List(model.rows, children: \.children, selection: $selection) { row in
-            TerminalSidebarRowView(
-                row: row,
-                isSelected: selection == row.id,
-                onActivate: { activate(row) },
-                onRename: { model.rename(row, to: $0) },
-                onColorChange: { model.setColor(row, to: $0) },
-                onClose: { model.close(row) }
-            )
+        VStack(spacing: 0) {
+            List(model.rows, children: \.children, selection: $selection) { row in
+                rowView(for: row)
+            }
+            .listStyle(.sidebar)
+            .focused($sidebarFocused)
+            .onExitCommand {
+                // Return keyboard focus to the terminal content area. Closes the
+                // checklists/ux.md CHK010 gap (entering/leaving the sidebar via keyboard).
+                model.focusActiveTerminal()
+            }
+            .onChange(of: model.rows) { newRows in
+                synchronizeSelection(with: newRows)
+            }
+            .onAppear {
+                synchronizeSelection(with: model.rows)
+            }
+            .background(activationShortcuts)
+            .background(widthObserver)
+
+            Divider()
+
+            Button {
+                model.createFolder()
+            } label: {
+                Label("New Folder", systemImage: "folder.badge.plus")
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .buttonStyle(.plain)
+            .padding(8)
         }
-        .listStyle(.sidebar)
-        .focused($sidebarFocused)
-        .onExitCommand {
-            // Return keyboard focus to the terminal content area. Closes the
-            // checklists/ux.md CHK010 gap (entering/leaving the sidebar via keyboard).
-            model.focusActiveTerminal()
-        }
-        .onChange(of: model.rows) { newRows in
-            synchronizeSelection(with: newRows)
-        }
-        .onAppear {
-            synchronizeSelection(with: model.rows)
-        }
-        .background(activationShortcuts)
-        .background(widthObserver)
     }
 
     /// Hidden buttons that map Return/Space to activating the current selection, matching
@@ -83,6 +89,32 @@ struct TerminalSidebarView: View {
     private func activate(_ row: TerminalSidebarModel.Row) {
         selection = row.id
         model.activate(row)
+    }
+
+    /// Handles a tab dropped onto `row`: moved into an existing folder, or grouped with a
+    /// target tab into a newly-created one. Extracted from the `List` row builder below to keep
+    /// its type-checking time reasonable (see checklists/ux.md: this mirrors the existing
+    /// `activate`/`activateSelection` extraction pattern).
+    private func handleDrop(of dropped: TerminalController, onto row: TerminalSidebarModel.Row) {
+        if let folderID = row.folderID {
+            model.moveTab(dropped, into: folderID)
+        } else if let target = row.controller {
+            model.groupTabs(dropped, with: target)
+        }
+    }
+
+    private func rowView(for row: TerminalSidebarModel.Row) -> TerminalSidebarRowView {
+        TerminalSidebarRowView(
+            row: row,
+            isSelected: selection == row.id,
+            onActivate: { activate(row) },
+            onRename: { model.rename(row, to: $0) },
+            onColorChange: { model.setColor(row, to: $0) },
+            onClose: { model.close(row) },
+            onToggleFolderCollapsed: { model.toggleFolderCollapsed(row) },
+            onDeleteFolder: { model.deleteFolder(row) },
+            onDropController: { handleDrop(of: $0, onto: row) }
+        )
     }
 
     /// Keeps `selection` pointing at a row that still exists, falling back to whichever row

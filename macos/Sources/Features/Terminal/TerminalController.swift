@@ -5,7 +5,7 @@ import Combine
 import GhosttyKit
 
 /// A classic, tabbed terminal experience.
-class TerminalController: BaseTerminalController, TabGroupCloseCoordinator.Controller {
+class TerminalController: BaseTerminalController, TabGroupCloseCoordinator.Controller, TerminalSidebarFolderStore.Controller {
     override var windowNibName: NSNib.Name? {
         let defaultValue = "Terminal"
 
@@ -65,6 +65,19 @@ class TerminalController: BaseTerminalController, TabGroupCloseCoordinator.Contr
     /// sidebar is enabled (see `Ghostty.Config.macosSidebarEnabled`), but harmless to create
     /// unconditionally since it does no work until observed.
     private(set) lazy var sidebarModel = TerminalSidebarModel(host: self)
+
+    /// This tab group's sidebar folder registry. See `TerminalSidebarFolderStore` for why this
+    /// is lazily owned per-window but redirects to a single canonical instance per tab group.
+    private(set) lazy var folderStore = TerminalSidebarFolderStore(owner: self, seed: [])
+
+    /// The sidebar folder this tab belongs to, if any. `nil` means ungrouped. Persisted via
+    /// window restoration (see TerminalRestorableState+InteralState.swift).
+    @Published var folderID: UUID? {
+        didSet {
+            guard folderID != oldValue else { return }
+            window?.invalidateRestorableState()
+        }
+    }
 
     /// The sidebar's last-known width in points, persisted via window restoration (see
     /// TerminalRestorableState+InteralState.swift). Clamped to the sidebar's min/max when
@@ -1016,6 +1029,7 @@ class TerminalController: BaseTerminalController, TabGroupCloseCoordinator.Contr
         let tabIndex: Int?
         weak var tabGroup: NSWindowTabGroup?
         let tabColor: TerminalTabColor
+        let folderID: UUID?
     }
 
     convenience init(_ ghostty: Ghostty.App, with undoState: UndoState) {
@@ -1028,6 +1042,7 @@ class TerminalController: BaseTerminalController, TabGroupCloseCoordinator.Contr
             if let terminalWindow = window as? TerminalWindow {
                 terminalWindow.tabColor = undoState.tabColor
             }
+            folderID = undoState.folderID
 
             // If we have a tab group and index, restore the tab to its original position
             if let tabGroup = undoState.tabGroup,
@@ -1071,7 +1086,8 @@ class TerminalController: BaseTerminalController, TabGroupCloseCoordinator.Contr
             focusedSurface: focusedSurface?.id,
             tabIndex: window.tabGroup?.windows.firstIndex(of: window),
             tabGroup: window.tabGroup,
-            tabColor: (window as? TerminalWindow)?.tabColor ?? .none)
+            tabColor: (window as? TerminalWindow)?.tabColor ?? .none,
+            folderID: folderID)
     }
 
     // MARK: - NSWindowController
@@ -1249,6 +1265,7 @@ class TerminalController: BaseTerminalController, TabGroupCloseCoordinator.Contr
         // `sidebarModel` for the common case where this window never used it.
         if derivedConfig.macosSidebarEnabled {
             sidebarModel.invalidate()
+            folderStore.invalidate()
         }
 
         // If we remove a window, we reset the cascade point to the key window so that
