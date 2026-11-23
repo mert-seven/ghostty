@@ -70,16 +70,6 @@ struct TerminalSidebarModelTests {
         #expect(title == "Untitled")
     }
 
-    // MARK: - Nested pane row title fallback (FR-010)
-
-    @Test func paneTitleUsesLiveTitleWhenPresent() {
-        #expect(TerminalSidebarModel.resolvePaneTitle(liveTitle: "vim") == "vim")
-    }
-
-    @Test func paneTitleFallsBackToUntitledWhenEmpty() {
-        #expect(TerminalSidebarModel.resolvePaneTitle(liveTitle: "") == "Untitled")
-    }
-
     // MARK: - Folder partitioning (Sidebar Folders feature)
     //
     // `partition` is the only real logic in folder grouping, deliberately extracted to operate
@@ -119,5 +109,156 @@ struct TerminalSidebarModelTests {
         let result = TerminalSidebarModel.partition(folderIDs: [], tabFolderIDs: [UUID(), nil])
         #expect(result.byFolder.isEmpty)
         #expect(result.ungrouped == [0, 1])
+    }
+
+    // MARK: - Auto-delete of emptied folders
+
+    @Test func autoDeleteReturnsFolderThatJustBecameEmpty() {
+        let folder = UUID()
+        #expect(TerminalSidebarModel.foldersToAutoDelete(previous: [folder: 1], current: [folder: 0]) == [folder])
+    }
+
+    @Test func autoDeleteIgnoresFolderCreatedEmpty() {
+        let folder = UUID()
+        // First sighting while empty ("+ New Folder"), and staying empty.
+        #expect(TerminalSidebarModel.foldersToAutoDelete(previous: [:], current: [folder: 0]).isEmpty)
+        #expect(TerminalSidebarModel.foldersToAutoDelete(previous: [folder: 0], current: [folder: 0]).isEmpty)
+    }
+
+    @Test func autoDeleteIgnoresFolderStillHoldingMembers() {
+        let folder = UUID()
+        #expect(TerminalSidebarModel.foldersToAutoDelete(previous: [folder: 2], current: [folder: 1]).isEmpty)
+    }
+
+    // MARK: - Layout (tab order follows the sidebar)
+
+    private typealias Layout = TerminalSidebarModel.Layout<String>
+
+    @Test func layoutFlattensFoldersBeforeUngroupedInRegistryOrder() {
+        let a = UUID()
+        let b = UUID()
+        let layout = Layout(folderIDs: [b, a], items: [("t0", a), ("t1", nil), ("t2", b), ("t3", a)])
+        #expect(layout.flattened == ["t2", "t0", "t3", "t1"])
+    }
+
+    @Test func layoutMoveIntoFolderAtIndex() {
+        let f = UUID()
+        var layout = Layout(folders: [.init(id: f, members: ["a", "b"])], ungrouped: ["c", "d"])
+        layout.move("d", to: f, at: 1)
+        #expect(layout.folders[0].members == ["a", "d", "b"])
+        #expect(layout.ungrouped == ["c"])
+    }
+
+    @Test func layoutMoveOutOfFolderToRoot() {
+        let f = UUID()
+        var layout = Layout(folders: [.init(id: f, members: ["a", "b"])], ungrouped: ["c"])
+        layout.move("a", to: nil, at: 0)
+        #expect(layout.folders[0].members == ["b"])
+        #expect(layout.ungrouped == ["a", "c"])
+    }
+
+    @Test func layoutMoveWithNilIndexAppends() {
+        let f = UUID()
+        var layout = Layout(folders: [.init(id: f, members: ["a"])], ungrouped: ["b", "c"])
+        layout.move("b", to: f, at: nil)
+        #expect(layout.folders[0].members == ["a", "b"])
+    }
+
+    // MARK: - Drop rules
+
+    private typealias Drag = TerminalSidebarModel.DragItem<String>
+    private typealias Target = TerminalSidebarModel.DropTarget<String>
+    private typealias Action = TerminalSidebarModel.DropAction<String>
+
+    private func resolve(_ drag: Drag, _ target: Target, _ layout: Layout) -> (Action, Target) {
+        let result = TerminalSidebarModel.resolveDrop(dragging: drag, onto: target, layout: layout)
+        return (result.action, result.indicator)
+    }
+
+    @Test func dropLooseTabOnLooseTabGroupsThem() {
+        let layout = Layout(folders: [], ungrouped: ["claude", "copilot"])
+        let (action, indicator) = resolve(.tab("claude"), .tab("copilot"), layout)
+        #expect(action == .group(with: "copilot"))
+        #expect(indicator == .tab("copilot"))
+    }
+
+    @Test func dropTabOnItselfIsRejected() {
+        let layout = Layout(folders: [], ungrouped: ["a"])
+        #expect(resolve(.tab("a"), .tab("a"), layout).0 == .none)
+    }
+
+    @Test func dropTabOnTabInsideFolderMovesIntoFolderAfterIt() {
+        let f = UUID()
+        let layout = Layout(folders: [.init(id: f, members: ["a", "b"])], ungrouped: ["c"])
+        let (action, indicator) = resolve(.tab("c"), .tab("a"), layout)
+        #expect(action == .moveTab(toFolder: f, index: 1))
+        #expect(indicator == .folder(f, index: 1))
+    }
+
+    @Test func dropTabOnFolderRowAppendsToFolder() {
+        let f = UUID()
+        let layout = Layout(folders: [.init(id: f, members: ["a"])], ungrouped: ["b"])
+        #expect(resolve(.tab("b"), .folder(f, index: nil), layout).0 == .moveTab(toFolder: f, index: nil))
+    }
+
+    @Test func dropTabOnItsOwnFolderRowIsNoOp() {
+        let f = UUID()
+        let layout = Layout(folders: [.init(id: f, members: ["a", "b"])], ungrouped: [])
+        #expect(resolve(.tab("a"), .folder(f, index: nil), layout).0 == .none)
+    }
+
+    @Test func reorderWithinFolderAdjustsForRemoval() {
+        let f = UUID()
+        let layout = Layout(folders: [.init(id: f, members: ["a", "b", "c"])], ungrouped: [])
+        // Drag "a" to between "b" and "c" (raw index 2) → index 1 after removing "a".
+        #expect(resolve(.tab("a"), .folder(f, index: 2), layout).0 == .moveTab(toFolder: f, index: 1))
+        // Dropping "a" right where it already is does nothing.
+        #expect(resolve(.tab("a"), .folder(f, index: 0), layout).0 == .none)
+        #expect(resolve(.tab("a"), .folder(f, index: 1), layout).0 == .none)
+    }
+
+    @Test func dropTabBetweenRootRowsUngroupsIt() {
+        let f = UUID()
+        let layout = Layout(folders: [.init(id: f, members: ["a"])], ungrouped: ["b", "c"])
+        // Root children: [f, b, c]; index 2 = between b and c.
+        let (action, indicator) = resolve(.tab("a"), .root(index: 2), layout)
+        #expect(action == .moveTab(toFolder: nil, index: 1))
+        #expect(indicator == .root(index: 2))
+    }
+
+    @Test func dropTabInsideFolderBlockAtRootSnapsToTopOfLooseTabs() {
+        let f = UUID()
+        let g = UUID()
+        let layout = Layout(folders: [.init(id: f, members: ["a"]), .init(id: g, members: [])], ungrouped: ["b"])
+        let (action, indicator) = resolve(.tab("a"), .root(index: 0), layout)
+        #expect(action == .moveTab(toFolder: nil, index: 0))
+        #expect(indicator == .root(index: 2))
+    }
+
+    @Test func reorderFoldersAtRoot() {
+        let f = UUID()
+        let g = UUID()
+        let h = UUID()
+        let layout = Layout(
+            folders: [.init(id: f, members: []), .init(id: g, members: []), .init(id: h, members: [])],
+            ungrouped: ["a"]
+        )
+        // Move f to after g (raw 2) → index 1 post-removal.
+        #expect(resolve(.folder(f), .root(index: 2), layout).0 == .moveFolder(toIndex: 1))
+        // Move h to top.
+        #expect(resolve(.folder(h), .root(index: 0), layout).0 == .moveFolder(toIndex: 0))
+        // A drop past the folder block snaps to its end.
+        let (action, indicator) = resolve(.folder(f), .root(index: 4), layout)
+        #expect(action == .moveFolder(toIndex: 2))
+        #expect(indicator == .root(index: 3))
+    }
+
+    @Test func foldersNeverNest() {
+        let f = UUID()
+        let g = UUID()
+        let layout = Layout(folders: [.init(id: f, members: ["a"]), .init(id: g, members: [])], ungrouped: ["b"])
+        #expect(resolve(.folder(f), .folder(g, index: nil), layout).0 == .none)
+        #expect(resolve(.folder(f), .folder(g, index: 0), layout).0 == .none)
+        #expect(resolve(.folder(f), .tab("b"), layout).0 == .none)
     }
 }

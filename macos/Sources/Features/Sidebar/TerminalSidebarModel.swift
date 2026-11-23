@@ -2,26 +2,26 @@ import AppKit
 import Combine
 
 /// Derives and publishes the sidebar's row list for one terminal window (one instance per
-/// `TerminalController`), projecting existing per-tab/per-pane state into a flat, hierarchical
-/// row list. This stores no independent source of truth of its own for tabs/panes — see
-/// data-model.md's "Sidebar row" section. The one exception is folders (see
-/// `TerminalSidebarFolderStore`), which this model reads but does not own. It also exposes the
-/// row-level actions (activate/rename/color/close/folder management) the sidebar views need,
-/// each of which forwards directly to the existing APIs those actions already use elsewhere in
-/// the app (native tab bar, command palette, etc), or to `folderStore` for folder-specific ones.
+/// `TerminalController`), projecting existing per-tab state into a one-level folder tree:
+/// folders first (each holding its member tabs), then ungrouped ("loose") tabs. This stores no
+/// independent source of truth of its own for tabs — see data-model.md's "Sidebar row" section.
+/// The one exception is folders (see `TerminalSidebarFolderStore`), which this model reads but
+/// does not own. It also exposes the row-level actions (activate/rename/color/close/folder
+/// management/reordering) the sidebar views need, each of which forwards directly to the
+/// existing APIs those actions already use elsewhere in the app, or to `folderStore`.
+///
+/// Split panes are intentionally *not* rows (see spec.md Clarifications 2026-11-23): a split
+/// tab is one row with an `isSplit` indicator, so only real folders ever show a disclosure arrow.
 final class TerminalSidebarModel: ObservableObject {
-    /// A single row in the sidebar: a top-level tab, a nested pane beneath one, or a folder
-    /// (also top-level, containing tabs as its own nested rows).
+    /// A single row in the sidebar: a tab, or a folder containing tabs as its `children`.
     struct Row: Identifiable, Equatable {
         enum RowID: Hashable {
             case tab(ObjectIdentifier)
-            case pane(ObjectIdentifier)
             case folder(UUID)
         }
 
         enum Kind {
             case tab(controller: TerminalController)
-            case pane(surface: Ghostty.SurfaceView, parentTitle: String)
             case folder(id: UUID)
         }
 
@@ -31,12 +31,15 @@ final class TerminalSidebarModel: ObservableObject {
         var color: TerminalTabColor
         var isAttentionNeeded: Bool
         var isActive: Bool
+        /// Tab rows only: whether this tab is split into multiple panes.
+        var isSplit: Bool = false
+        /// Folder rows only: member tab rows, always populated regardless of collapsed state
+        /// (the outline view itself hides them when collapsed). `nil` for tab rows.
         var children: [Row]?
-        /// Folder rows only: how many tabs currently belong to this folder. Drives the
-        /// empty-folder "drag a tab here" caption.
-        var memberCount: Int = 0
         /// Folder rows only: mirrors the folder's persisted collapsed state.
         var isFolderCollapsed: Bool = false
+
+        var memberCount: Int { children?.count ?? 0 }
 
         var isTab: Bool {
             if case .tab = kind { true } else { false }
@@ -54,26 +57,20 @@ final class TerminalSidebarModel: ObservableObject {
             if case .tab(let controller) = kind { controller } else { nil }
         }
 
-        var parentTitle: String? {
-            if case .pane(_, let parentTitle) = kind { parentTitle } else { nil }
-        }
-
         static func == (lhs: Row, rhs: Row) -> Bool {
             lhs.id == rhs.id &&
                 lhs.title == rhs.title &&
                 lhs.color == rhs.color &&
                 lhs.isAttentionNeeded == rhs.isAttentionNeeded &&
                 lhs.isActive == rhs.isActive &&
+                lhs.isSplit == rhs.isSplit &&
                 lhs.children == rhs.children &&
-                lhs.memberCount == rhs.memberCount &&
                 lhs.isFolderCollapsed == rhs.isFolderCollapsed
         }
     }
 
-    /// The current row list: folders first (in creation order), each with nested entries for
-    /// their member tabs when expanded, followed by ungrouped tabs — each tab in turn with
-    /// nested entries for its panes when that tab is split. Recomputed immediately whenever any
-    /// dependency (tab list, title, color, split state, bell, folder registry) changes.
+    /// The current row list: folders first (in registry order), each with its member tabs as
+    /// `children`, followed by ungrouped tabs in tab order.
     @Published private(set) var rows: [Row] = []
 
     /// The tab whose window hosts this sidebar.
@@ -92,8 +89,37 @@ final class TerminalSidebarModel: ObservableObject {
     /// KVO observation of which tab is currently selected within the tab group.
     private var tabGroupSelectionObservation: NSKeyValueObservation?
 
+    /// The tab group the two observations above are attached to. A window's `tabGroup`
+    /// object changes after creation (a new tab joins its parent's group a moment after its
+    /// window is built), so `refresh()` re-checks this every time — see
+    /// `ensureCurrentTabGroup()`.
+    private weak var observedTabGroup: NSWindowTabGroup?
+
+    /// Whether a coalesced `refresh()` is already queued (see `setNeedsRefresh`).
+    private var refreshScheduled = false
+
+    /// Set while `applyTabOrder` is removing/re-adding windows, so the transient tab-group
+    /// churn it causes doesn't trigger refreshes (or auto-deletes) mid-reorder.
+    private var isReorderingTabs = false
+
+    /// Each folder's member count as of the previous `refresh()`, used to detect a folder that
+    /// just became empty (see `scheduleAutoDeleteCheck`).
+    private var previousMemberCounts: [UUID: Int] = [:]
+
+    /// Set once the app begins terminating, so windows tearing down during quit never
+    /// auto-delete folders that should be restored on next launch.
+    private static var appIsTerminating = false
+    private static let terminationObserver: NSObjectProtocol = NotificationCenter.default.addObserver(
+        forName: NSApplication.willTerminateNotification,
+        object: nil,
+        queue: .main
+    ) { _ in
+        TerminalSidebarModel.appIsTerminating = true
+    }
+
     init(host: TerminalController) {
         self.hostController = host
+        _ = Self.terminationObserver
         attach()
     }
 
@@ -104,12 +130,12 @@ final class TerminalSidebarModel: ObservableObject {
 
         hostCancellables.removeAll()
         NotificationCenter.default.publisher(for: Ghostty.Notification.ghosttyPresentTerminal)
-            .sink { [weak self] _ in self?.refresh() }
+            .sink { [weak self] _ in self?.setNeedsRefresh() }
             .store(in: &hostCancellables)
         NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)
-            .sink { [weak self] _ in self?.refresh() }
+            .sink { [weak self] _ in self?.setNeedsRefresh() }
             .store(in: &hostCancellables)
-        host.folderStore.objectWillChange
+        host.folderStore.didChange
             .sink { [weak self] _ in self?.refresh() }
             .store(in: &hostCancellables)
 
@@ -124,15 +150,20 @@ final class TerminalSidebarModel: ObservableObject {
     private func resubscribeToTabGroup(window: NSWindow?) {
         tabGroupWindowsObservation?.invalidate()
         tabGroupSelectionObservation?.invalidate()
+        tabGroupWindowsObservation = nil
+        tabGroupSelectionObservation = nil
+        observedTabGroup = window?.tabGroup
 
         guard let tabGroup = window?.tabGroup else { return }
 
         tabGroupWindowsObservation = tabGroup.observe(\.windows, options: [.new]) { [weak self] _, _ in
-            self?.resubscribeToSiblings()
-            self?.refresh()
+            guard let self, !self.isReorderingTabs else { return }
+            self.resubscribeToSiblings()
+            self.setNeedsRefresh()
         }
         tabGroupSelectionObservation = tabGroup.observe(\.selectedWindow, options: [.new]) { [weak self] _, _ in
-            self?.refresh()
+            guard let self, !self.isReorderingTabs else { return }
+            self.setNeedsRefresh()
         }
     }
 
@@ -143,13 +174,16 @@ final class TerminalSidebarModel: ObservableObject {
         siblingCancellables.removeAll()
 
         for controller in siblingControllers() {
+            // `objectWillChange` fires from `willSet` — *before* e.g. `folderID` is actually
+            // stored — so re-reading synchronously here would see stale values. Coalesce onto
+            // the next main-queue turn instead (see `setNeedsRefresh`).
             controller.objectWillChange
-                .sink { [weak self] _ in self?.refresh() }
+                .sink { [weak self] _ in self?.setNeedsRefresh() }
                 .store(in: &siblingCancellables)
 
             if let window = controller.window as? TerminalWindow {
                 window.tabColorDidChange
-                    .sink { [weak self] _ in self?.refresh() }
+                    .sink { [weak self] _ in self?.setNeedsRefresh() }
                     .store(in: &siblingCancellables)
             }
         }
@@ -166,22 +200,61 @@ final class TerminalSidebarModel: ObservableObject {
         return controllers.isEmpty ? [host] : controllers
     }
 
+    /// Re-attaches observation if the host window has moved to a different tab group since we
+    /// last looked (e.g. a new tab that just joined its parent's tabs), and makes the folder
+    /// store sync its registry with that group. Without this, a new tab's sidebar watched a
+    /// stale one-window group and showed no folders.
+    private func ensureCurrentTabGroup() {
+        guard let host = hostController else { return }
+        if host.window?.tabGroup !== observedTabGroup {
+            resubscribeToTabGroup(window: host.window)
+            resubscribeToSiblings()
+        }
+        host.folderStore.reconcileWithTabGroup()
+    }
+
+    /// Queues a single `refresh()` on the next main-queue turn, coalescing bursts of change
+    /// notifications (and letting `willSet`-based publishers finish storing their new value).
+    private func setNeedsRefresh() {
+        guard !refreshScheduled else { return }
+        refreshScheduled = true
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.refreshScheduled = false
+            self.refresh()
+        }
+    }
+
     /// Recomputes `rows` from current state. Cheap enough to call on every relevant change at
-    /// the scale this feature targets (a few dozen tabs, a handful of panes each — see plan.md
-    /// Scale/Scope).
+    /// the scale this feature targets (a few dozen tabs — see plan.md Scale/Scope).
     private func refresh() {
+        guard !isReorderingTabs else { return }
+        ensureCurrentTabGroup()
         let folders = hostController?.folderStore.records ?? []
         let tabs = siblingControllers().map { ($0, Self.row(for: $0)) }
-        rows = Self.groupRows(folders: folders, tabs: tabs)
+        let newRows = Self.groupRows(folders: folders, tabs: tabs)
+
+        let currentCounts = Dictionary(uniqueKeysWithValues: newRows.compactMap { row in
+            row.folderID.map { ($0, row.memberCount) }
+        })
+        let emptied = Self.foldersToAutoDelete(previous: previousMemberCounts, current: currentCounts)
+        if !emptied.isEmpty {
+            scheduleAutoDeleteCheck(emptied)
+        }
+        previousMemberCounts = currentCounts
+
+        if newRows != rows {
+            rows = newRows
+        }
     }
+
+    // MARK: - Pure grouping/layout logic (unit tested)
 
     /// Partitions tab indices by folder membership: for each folder id (in the order given), the
     /// indices of `tabFolderIDs` belonging to it; then, separately, the indices belonging to no
     /// known folder — either because their `folderID` is `nil`, or because it points at a folder
     /// that no longer exists (e.g. deleted from another window a moment ago; treated as
-    /// ungrouped rather than dropped). Expressed over bare indices/ids (no `Row`/
-    /// `TerminalController` involved) so this — the only real logic in folder grouping — can be
-    /// unit tested directly, mirroring `resolveTabTitle`'s extracted-pure-core pattern above.
+    /// ungrouped rather than dropped).
     static func partition(folderIDs: [UUID], tabFolderIDs: [UUID?]) -> (byFolder: [UUID: [Int]], ungrouped: [Int]) {
         let known = Set(folderIDs)
         var byFolder: [UUID: [Int]] = [:]
@@ -198,9 +271,191 @@ final class TerminalSidebarModel: ObservableObject {
         return (byFolder, ungrouped)
     }
 
-    /// Assembles the final row list: folders always render first, in registry (creation) order
-    /// — regardless of member count — each showing its member tab rows as `children` when
-    /// expanded, followed by every ungrouped tab in existing tab order.
+    /// Folders whose member count went from >0 to 0 (or that vanished from `current` while
+    /// non-empty is *not* counted — a deleted folder has nothing left to delete). Folders that
+    /// were created empty and have never had members are never returned.
+    static func foldersToAutoDelete(previous: [UUID: Int], current: [UUID: Int]) -> [UUID] {
+        current.compactMap { id, count in
+            guard count == 0, let before = previous[id], before > 0 else { return nil }
+            return id
+        }
+    }
+
+    /// The one-level sidebar layout over arbitrary item identities: folders (in registry order)
+    /// each holding member items, then ungrouped items. Flattening it gives the order the tab
+    /// group's windows should be in so that Cmd+1…9 / next-tab follow what the sidebar shows.
+    struct Layout<Item: Equatable>: Equatable {
+        struct Folder: Equatable {
+            let id: UUID
+            var members: [Item]
+        }
+
+        var folders: [Folder]
+        var ungrouped: [Item]
+
+        init(folders: [Folder], ungrouped: [Item]) {
+            self.folders = folders
+            self.ungrouped = ungrouped
+        }
+
+        init(folderIDs: [UUID], items: [(Item, UUID?)]) {
+            let (byFolder, ungroupedIndices) = TerminalSidebarModel.partition(
+                folderIDs: folderIDs,
+                tabFolderIDs: items.map(\.1)
+            )
+            self.folders = folderIDs.map { id in
+                Folder(id: id, members: (byFolder[id] ?? []).map { items[$0].0 })
+            }
+            self.ungrouped = ungroupedIndices.map { items[$0].0 }
+        }
+
+        var flattened: [Item] {
+            folders.flatMap(\.members) + ungrouped
+        }
+
+        /// The folder `item` currently belongs to (`nil` if ungrouped or absent).
+        func folder(of item: Item) -> UUID? {
+            folders.first { $0.members.contains(item) }?.id
+        }
+
+        /// `item`'s index within its current group (a folder or the ungrouped list).
+        func index(of item: Item) -> Int? {
+            if let folderID = folder(of: item),
+               let folder = folders.first(where: { $0.id == folderID }) {
+                return folder.members.firstIndex(of: item)
+            }
+            return ungrouped.firstIndex(of: item)
+        }
+
+        func members(of folderID: UUID?) -> [Item] {
+            guard let folderID else { return ungrouped }
+            return folders.first { $0.id == folderID }?.members ?? []
+        }
+
+        /// Removes `item` from wherever it is, then inserts it into `folderID` (`nil` =
+        /// ungrouped) at `index` (clamped; `nil` = end). `index` is interpreted *after* removal.
+        mutating func move(_ item: Item, to folderID: UUID?, at index: Int?) {
+            for i in folders.indices {
+                folders[i].members.removeAll { $0 == item }
+            }
+            ungrouped.removeAll { $0 == item }
+
+            func insert(into list: inout [Item]) {
+                let position = min(max(index ?? list.count, 0), list.count)
+                list.insert(item, at: position)
+            }
+
+            if let folderID, let i = folders.firstIndex(where: { $0.id == folderID }) {
+                insert(into: &folders[i].members)
+            } else {
+                insert(into: &ungrouped)
+            }
+        }
+    }
+
+    /// What the user is dragging in the sidebar.
+    enum DragItem<Item: Hashable>: Equatable {
+        case tab(Item)
+        case folder(UUID)
+    }
+
+    /// Where the outline view proposes to drop: between rows at the root (`index` into
+    /// `folders + ungrouped`), inside/onto a folder (`index == nil` means ON the folder row), or
+    /// ON a tab row.
+    enum DropTarget<Item: Hashable>: Equatable {
+        case root(index: Int)
+        case folder(UUID, index: Int?)
+        case tab(Item)
+    }
+
+    /// The model-level effect of a drop. Indices are in post-removal coordinates, ready to pass
+    /// to `Layout.move` / `TerminalSidebarFolderStore.move`.
+    enum DropAction<Item: Hashable>: Equatable {
+        case none
+        /// Group the dragged tab with this (loose) target tab into a brand-new folder.
+        case group(with: Item)
+        case moveTab(toFolder: UUID?, index: Int?)
+        case moveFolder(toIndex: Int)
+    }
+
+    /// Resolves a proposed drop into an action plus the (possibly retargeted) place the outline
+    /// view should draw its drop indicator, implementing the drop-rule table from the plan:
+    /// - tab ON loose tab → new folder; tab ON tab-in-folder → into that folder after it;
+    /// - tab ON/inside folder → into that folder; tab between root rows → ungroup + reorder;
+    /// - folder between root rows → reorder folders; folders never nest; self-drops are no-ops.
+    static func resolveDrop<Item: Hashable>(
+        dragging dragged: DragItem<Item>,
+        onto target: DropTarget<Item>,
+        layout: Layout<Item>
+    ) -> (action: DropAction<Item>, indicator: DropTarget<Item>) {
+        let none: (DropAction<Item>, DropTarget<Item>) = (.none, target)
+        let folderCount = layout.folders.count
+
+        switch dragged {
+        case .folder(let draggedID):
+            guard case .root(let rawIndex) = target else { return none }
+            // Folders are pinned above loose tabs, so any root drop past the folder block
+            // snaps to the end of the folder block.
+            let clamped = min(rawIndex, folderCount)
+            guard let current = layout.folders.firstIndex(where: { $0.id == draggedID }) else { return none }
+            let adjusted = current < clamped ? clamped - 1 : clamped
+            guard adjusted != current else { return (.none, .root(index: clamped)) }
+            return (.moveFolder(toIndex: adjusted), .root(index: clamped))
+
+        case .tab(let draggedTab):
+            let currentFolder = layout.folder(of: draggedTab)
+            let currentIndex = layout.index(of: draggedTab)
+
+            /// Converts a raw (pre-removal) index within `folderID`'s list into a post-removal one.
+            func adjusted(_ raw: Int, in folderID: UUID?) -> Int {
+                if currentFolder == folderID, let currentIndex, currentIndex < raw {
+                    return raw - 1
+                }
+                return raw
+            }
+
+            func isNoOp(_ folderID: UUID?, _ index: Int?) -> Bool {
+                guard currentFolder == folderID, let currentIndex else { return false }
+                let members = layout.members(of: folderID)
+                let finalIndex = index ?? (members.count - 1)
+                return finalIndex == currentIndex
+            }
+
+            switch target {
+            case .tab(let targetTab):
+                guard targetTab != draggedTab else { return none }
+                if let targetFolder = layout.folder(of: targetTab) {
+                    // ON a tab inside a folder: place right after it in that folder.
+                    guard let targetIndex = layout.members(of: targetFolder).firstIndex(of: targetTab) else { return none }
+                    let raw = targetIndex + 1
+                    let index = adjusted(raw, in: targetFolder)
+                    if isNoOp(targetFolder, index) { return (.none, .folder(targetFolder, index: raw)) }
+                    return (.moveTab(toFolder: targetFolder, index: index), .folder(targetFolder, index: raw))
+                }
+                return (.group(with: targetTab), .tab(targetTab))
+
+            case .folder(let folderID, let rawIndex):
+                // Dropping ON the folder a tab already belongs to is a no-op (spec Edge Cases).
+                if rawIndex == nil, currentFolder == folderID { return none }
+                let index = rawIndex.map { adjusted($0, in: folderID) }
+                if isNoOp(folderID, index) { return none }
+                return (.moveTab(toFolder: folderID, index: index), target)
+
+            case .root(let rawIndex):
+                // Root children are `folders + ungrouped`; a drop inside the folder block
+                // snaps to the top of the loose area.
+                let looseRaw = max(rawIndex - folderCount, 0)
+                let indicator = DropTarget<Item>.root(index: folderCount + looseRaw)
+                let index = adjusted(looseRaw, in: nil)
+                if isNoOp(nil, index) { return (.none, indicator) }
+                return (.moveTab(toFolder: nil, index: index), indicator)
+            }
+        }
+    }
+
+    /// Assembles the final row list: folders always render first, in registry order —
+    /// regardless of member count — each with its member tab rows as `children`, followed by
+    /// every ungrouped tab in existing tab order.
     static func groupRows(folders: [FolderRecord], tabs: [(TerminalController, Row)]) -> [Row] {
         let (byFolder, ungroupedIndices) = partition(
             folderIDs: folders.map(\.id),
@@ -216,8 +471,7 @@ final class TerminalSidebarModel: ObservableObject {
                 color: .none,
                 isAttentionNeeded: members.contains { $0.isAttentionNeeded },
                 isActive: members.contains { $0.isActive },
-                children: (record.isCollapsed || members.isEmpty) ? nil : members,
-                memberCount: members.count,
+                children: members,
                 isFolderCollapsed: record.isCollapsed
             )
         }
@@ -228,37 +482,14 @@ final class TerminalSidebarModel: ObservableObject {
 
     private static func row(for controller: TerminalController) -> Row {
         let window = controller.window
-        let color = (window as? TerminalWindow)?.tabColor ?? .none
-        let title = resolvedTabTitle(controller: controller, window: window)
-        let tabIsActive = isActiveTab(window: window)
-        let children: [Row]? = controller.surfaceTree.isSplit
-            ? controller.surfaceTree.map { paneRow(for: $0, parentTitle: title, controller: controller, tabIsActive: tabIsActive) }
-            : nil
-
         return Row(
             id: .tab(ObjectIdentifier(controller)),
             kind: .tab(controller: controller),
-            title: title,
-            color: color,
+            title: resolvedTabTitle(controller: controller, window: window),
+            color: (window as? TerminalWindow)?.tabColor ?? .none,
             isAttentionNeeded: controller.bell,
-            isActive: tabIsActive,
-            children: children
-        )
-    }
-
-    private static func paneRow(
-        for surface: Ghostty.SurfaceView,
-        parentTitle: String,
-        controller: TerminalController,
-        tabIsActive: Bool
-    ) -> Row {
-        return Row(
-            id: .pane(ObjectIdentifier(surface)),
-            kind: .pane(surface: surface, parentTitle: parentTitle),
-            title: resolvePaneTitle(liveTitle: surface.title),
-            color: .none,
-            isAttentionNeeded: surface.bell,
-            isActive: tabIsActive && controller.focusedSurface === surface,
+            isActive: isActiveTab(window: window),
+            isSplit: controller.surfaceTree.isSplit,
             children: nil
         )
     }
@@ -287,12 +518,6 @@ final class TerminalSidebarModel: ObservableObject {
         return terminalTitle.isEmpty ? "Untitled" : terminalTitle
     }
 
-    /// Pure form of a nested pane row's title fallback (live title, else "Untitled").
-    /// Renaming does not apply to panes (see spec.md Assumptions), so there's no override.
-    static func resolvePaneTitle(liveTitle: String) -> String {
-        liveTitle.isEmpty ? "Untitled" : liveTitle
-    }
-
     /// Whether `window` is the currently selected tab within its tab group (or the only tab,
     /// if there is no tab group at all).
     private static func isActiveTab(window: NSWindow?) -> Bool {
@@ -312,8 +537,34 @@ final class TerminalSidebarModel: ObservableObject {
         return Self.findRow(withID: id, in: rows ?? self.rows) != nil
     }
 
-    func firstActiveRowID(in rows: [Row]? = nil) -> Row.ID? {
-        Self.findActiveRow(in: rows ?? self.rows)?.id
+    /// The active tab's row id (the tab itself, never its folder).
+    func activeTabRowID() -> Row.ID? {
+        for row in rows {
+            if row.isTab, row.isActive { return row.id }
+            if let active = row.children?.first(where: { $0.isActive }) { return active.id }
+        }
+        return nil
+    }
+
+    /// The sidebar's current layout over row identities (used by the view to resolve drops).
+    func rowLayout() -> Layout<ObjectIdentifier> {
+        var folders: [Layout<ObjectIdentifier>.Folder] = []
+        var ungrouped: [ObjectIdentifier] = []
+        for row in rows {
+            switch row.kind {
+            case .folder(let id):
+                let members = (row.children ?? []).compactMap { row in row.controller.map { ObjectIdentifier($0) } }
+                folders.append(.init(id: id, members: members))
+            case .tab(let controller):
+                ungrouped.append(ObjectIdentifier(controller))
+            }
+        }
+        return Layout(folders: folders, ungrouped: ungrouped)
+    }
+
+    /// Every folder (id, title), in registry order — for the "Move to Folder" menu.
+    var folders: [(id: UUID, title: String)] {
+        rows.compactMap { row in row.folderID.map { ($0, row.title) } }
     }
 
     private static func findRow(withID id: Row.ID, in rows: [Row]) -> Row? {
@@ -326,36 +577,14 @@ final class TerminalSidebarModel: ObservableObject {
         return nil
     }
 
-    /// Finds the currently-active row, preferring the active tab's active nested pane (if any)
-    /// over the tab row itself. For a folder, this naturally falls through to the folder row
-    /// itself when it's collapsed (its active member isn't present in `children` to recurse
-    /// into), and to the active member/pane when expanded.
-    private static func findActiveRow(in rows: [Row]) -> Row? {
-        for row in rows where row.isActive {
-            if let children = row.children, let activeChild = children.first(where: { $0.isActive }) {
-                return findActiveRow(in: [activeChild]) ?? activeChild
-            }
-            return row
-        }
-        return nil
-    }
-
     // MARK: - Row actions
 
-    /// Activates a row: switches to its tab (and, for a nested row, focuses that specific
-    /// pane), reusing the same notification the command palette's "Focus: …" entries already
-    /// post (see research.md decision #7). Folder rows have no activation behavior of their
-    /// own — see `toggleFolderCollapsed`.
+    /// Activates a tab row by switching to it, reusing the same notification the command
+    /// palette's "Focus: …" entries already post (see research.md decision #7). Folder rows
+    /// have no activation behavior of their own — see `setFolderCollapsed`.
     func activate(_ row: Row) {
-        switch row.kind {
-        case .tab(let controller):
-            guard let target = controller.focusedSurface else { return }
-            NotificationCenter.default.post(name: Ghostty.Notification.ghosttyPresentTerminal, object: target)
-        case .pane(let surface, _):
-            NotificationCenter.default.post(name: Ghostty.Notification.ghosttyPresentTerminal, object: surface)
-        case .folder:
-            return
-        }
+        guard case .tab(let controller) = row.kind, let target = controller.focusedSurface else { return }
+        NotificationCenter.default.post(name: Ghostty.Notification.ghosttyPresentTerminal, object: target)
     }
 
     /// Sets or clears a tab row's custom title, or renames a folder row. An empty/whitespace-only
@@ -370,8 +599,6 @@ final class TerminalSidebarModel: ObservableObject {
         case .folder(let id):
             guard let trimmed, !trimmed.isEmpty else { return }
             hostController?.folderStore.rename(id, to: trimmed)
-        case .pane:
-            return
         }
     }
 
@@ -397,29 +624,62 @@ final class TerminalSidebarModel: ObservableObject {
     /// Deletes a folder row, ungrouping (never closing) its member tabs first.
     func deleteFolder(_ row: Row) {
         guard let folderID = row.folderID else { return }
+        deleteFolder(id: folderID)
+    }
+
+    private func deleteFolder(id folderID: UUID) {
         for controller in siblingControllers() where controller.folderID == folderID {
             controller.folderID = nil
         }
         hostController?.folderStore.deleteFolder(folderID)
+        applyTabOrder(currentLayout().flattened)
+        refresh()
     }
 
-    /// Toggles a folder row's collapsed state.
-    func toggleFolderCollapsed(_ row: Row) {
-        guard let folderID = row.folderID else { return }
-        hostController?.folderStore.setCollapsed(folderID, !row.isFolderCollapsed)
+    func setFolderCollapsed(_ folderID: UUID, _ collapsed: Bool) {
+        guard let store = hostController?.folderStore,
+              store.records.first(where: { $0.id == folderID })?.isCollapsed != collapsed else { return }
+        store.setCollapsed(folderID, collapsed)
     }
 
-    /// Moves a tab into a folder, or ungroups it (`folderID: nil`).
-    func moveTab(_ controller: TerminalController, into folderID: UUID?) {
+    /// Moves a tab into `folderID` (`nil` = ungrouped) at `index` within that group (post-removal
+    /// coordinates, `nil` = end), then reorders the tab group so tab order matches the sidebar.
+    func moveTab(_ controller: TerminalController, into folderID: UUID?, at index: Int? = nil) {
+        var layout = currentLayout()
+        layout.move(controller, to: folderID, at: index)
         controller.folderID = folderID
+        applyTabOrder(layout.flattened)
+        refresh()
     }
 
-    /// Groups two ungrouped tabs into a newly-created folder — used when a tab is dragged onto
-    /// another tab row directly (rather than onto an existing folder row).
-    func groupTabs(_ dragged: TerminalController, with target: TerminalController) {
-        guard let folderID = hostController?.folderStore.createFolder() else { return }
-        dragged.folderID = folderID
+    /// Groups two tabs into a newly-created "Untitled Folder" — used when a tab is dragged onto
+    /// another loose tab row. The target keeps its place; the dragged tab lands right after it.
+    /// Returns the new folder's id so the view can immediately start renaming it.
+    @discardableResult
+    func groupTabs(_ dragged: TerminalController, with target: TerminalController) -> UUID? {
+        guard let folderID = hostController?.folderStore.createFolder() else { return nil }
+        var layout = currentLayout()
+        layout.move(target, to: folderID, at: nil)
+        layout.move(dragged, to: folderID, at: nil)
         target.folderID = folderID
+        dragged.folderID = folderID
+        applyTabOrder(layout.flattened)
+        refresh()
+        return folderID
+    }
+
+    /// Moves a folder to `index` in registry order (post-removal coordinates).
+    func moveFolder(_ folderID: UUID, to index: Int) {
+        hostController?.folderStore.move(folderID, toIndex: index)
+        applyTabOrder(currentLayout().flattened)
+        refresh()
+    }
+
+    /// Re-applies the sidebar's order to the tab group (e.g. after a new tab inherited its
+    /// parent's folder but was placed elsewhere by `window-new-tab-position`).
+    func syncTabOrder() {
+        applyTabOrder(currentLayout().flattened)
+        refresh()
     }
 
     /// Returns keyboard focus to the terminal content area, used when the user presses Escape
@@ -427,6 +687,59 @@ final class TerminalSidebarModel: ObservableObject {
     func focusActiveTerminal() {
         guard let target = hostController?.focusedSurface else { return }
         Ghostty.moveFocus(to: target)
+    }
+
+    // MARK: - Tab order / auto-delete plumbing
+
+    private func currentLayout() -> Layout<TerminalController> {
+        let folderIDs = hostController?.folderStore.records.map(\.id) ?? []
+        return Layout(folderIDs: folderIDs, items: siblingControllers().map { ($0, $0.folderID) })
+    }
+
+    /// Reorders the tab group's windows to `desired`, using the same remove + re-add sequence
+    /// as `TerminalController.onMoveTab`. Only windows that are out of place are touched, and
+    /// the previously-selected tab stays selected.
+    private func applyTabOrder(_ desired: [TerminalController]) {
+        guard let tabGroup = hostController?.window?.tabGroup else { return }
+        let desiredWindows = desired.compactMap(\.window)
+        guard desiredWindows.count == tabGroup.windows.count,
+              desiredWindows != tabGroup.windows else { return }
+
+        let selected = tabGroup.selectedWindow
+        isReorderingTabs = true
+        NSAnimationContext.beginGrouping()
+        NSAnimationContext.current.duration = 0
+        for (index, window) in desiredWindows.enumerated() {
+            let current = tabGroup.windows
+            guard index < current.count, current[index] !== window else { continue }
+            tabGroup.removeWindow(window)
+            let remaining = tabGroup.windows
+            if index == 0 {
+                _ = remaining.first?.addTabbedWindowSafely(window, ordered: .below)
+            } else {
+                _ = remaining[index - 1].addTabbedWindowSafely(window, ordered: .above)
+            }
+        }
+        NSAnimationContext.endGrouping()
+        selected?.makeKey()
+        isReorderingTabs = false
+
+        // The tab group's window list KVO was ignored while reordering; resubscribe once now.
+        resubscribeToSiblings()
+    }
+
+    /// A folder just lost its last member (closed, dragged out, or torn off into another
+    /// window). Re-check on the next main-queue turn — after any transient tab-group churn has
+    /// settled — and delete it if it's still empty. Folders created empty via "+ New Folder"
+    /// never trigger this (see `foldersToAutoDelete`).
+    private func scheduleAutoDeleteCheck(_ candidates: [UUID]) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self, !Self.appIsTerminating, !self.isReorderingTabs else { return }
+            let layout = self.currentLayout()
+            for folder in layout.folders where candidates.contains(folder.id) && folder.members.isEmpty {
+                self.hostController?.folderStore.deleteFolder(folder.id)
+            }
+        }
     }
 
     /// Tears down observation and drops `rows`. Must be called from the host window's

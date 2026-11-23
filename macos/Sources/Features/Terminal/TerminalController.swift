@@ -532,6 +532,14 @@ class TerminalController: BaseTerminalController, TabGroupCloseCoordinator.Contr
         // is used in the tab bar. This fixes that. If we can find a more robust
         // solution we should do that.
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
+            // With the sidebar, new tabs always start ungrouped (folders are filled only by
+            // dragging). `window-new-tab-position` may still have placed the tab between
+            // folder members in the tab group; pull it back in line so tab order (Cmd+1…9)
+            // matches the sidebar.
+            if parentController.derivedConfig.macosSidebarEnabled,
+               parentController.window?.isVisible == true {
+                parentController.sidebarModel.syncTabOrder()
+            }
             controller.relabelTabs()
         }
 

@@ -91,6 +91,20 @@ description: "Task list for Sidebar Folders"
 - [X] T028 [P] [FOUND] Ran `TerminalSidebarModelTests`, `TerminalSidebarFolderStoreTests`, and `TerminalRestorableTests` (including the new folder round-trip/legacy-default cases) via `xcodebuild test` — all pass.
 - [ ] T029 [FOUND] Manual end-to-end pass with `macos-sidebar` enabled. Partially verified only: the built app launches cleanly with `macos-sidebar = true` and stays up with no crash (smoke-tested via a disposable process, config-scoped to `/tmp`, cleanly terminated afterward). The interactive checks — drag tab-onto-tab and tab-onto-folder, inline rename, collapse/expand, delete-a-populated-folder, quit/relaunch persistence, and sibling-window consistency — require GUI interaction and screen capture, neither available in this environment (no Screen Recording permission, no input-injection tooling), and were **not** exercised. This step needs a hands-on pass by the user.
 
+## Phase 8: Rework (Clarifications 2026-11-23)
+
+- [X] T030 Drop pane rows from `TerminalSidebarModel` (`Row.isSplit` instead); folders always carry member rows as `children`
+- [X] T031 Coalesce `refresh()` onto the next main-queue turn for `objectWillChange`-driven updates (fixes stale reads of `folderID` etc. from `willSet`)
+- [X] T032 Pure `Layout` / `resolveDrop` / `foldersToAutoDelete` in `TerminalSidebarModel` plus unit tests; `TerminalSidebarFolderStore.move` plus a test
+- [X] T033 `moveTab(_:into:at:)`, `moveFolder`, `groupTabs` returning the new id, and tab-group order sync (`applyTabOrder`)
+- [X] T034 Auto-delete folders that go from >0 to 0 members (deferred re-check; skipped while the app is terminating)
+- [X] T035 `TerminalSidebarFolderStore` marks restorable state dirty on every registry change (rename/collapse/create/reorder previously weren't saved on their own)
+- [X] T036 New `TerminalSidebarOutlineView` (`NSOutlineView`): drag/drop, inline rename, context menu (Rename, Color, Move to Folder, Remove from Folder, Close / Rename, Delete Folder), Return/Space/Esc
+- [X] T037 Remove `TerminalSidebarRow.swift` and the unused `TerminalController: Transferable` conformance
+- [X] T038 New tabs inherit the parent's folder (`TerminalController.newTab`)
+- [X] T039 Build plus `macos/build.nu --action test` plus `swiftlint lint --strict --fix`: build succeeded, 0 lint violations, all tests pass (including the new drop-rule, layout, auto-delete and folder-move tests)
+- [ ] T040 Manual pass (see plan's Verification list)
+
 ## Dependencies & Execution Order
 
 - **Phase 1 (Foundational)** blocks every user story — `FolderRecord`/`TerminalSidebarFolderStore`/`folderID`/`Transferable` must exist before any row can be grouped, renamed, deleted, or persisted.

@@ -28,7 +28,25 @@ final class TerminalSidebarFolderStore: ObservableObject {
     /// The folder registry, in creation order. Always read this on `canonical`, never on a
     /// non-canonical sibling instance directly (both `records` and every mutating method below
     /// already redirect for you).
-    @Published private(set) var records: [FolderRecord] = []
+    ///
+    /// Notifies via `didChange`, not `objectWillChange`, on purpose: `@Published`'s
+    /// `objectWillChange` fires from `willSet`, i.e. *before* the new value is actually stored —
+    /// a subscriber that reacts by synchronously re-reading `records` (as
+    /// `TerminalSidebarModel.refresh()` does) would observe the stale, pre-mutation array. Firing
+    /// `didChange` from `didSet` instead guarantees subscribers see the fully-applied value.
+    @Published private(set) var records: [FolderRecord] = [] {
+        didSet {
+            guard records != oldValue else { return }
+            // Folder create/rename/collapse/reorder must be saved even when no tab's own
+            // `folderID` changed, so mark this window's restorable state dirty here.
+            owner?.window?.invalidateRestorableState()
+            didChange.send()
+        }
+    }
+
+    /// Fires after `records` has finished changing (see note above). This is what
+    /// `TerminalSidebarModel` should subscribe to, not `objectWillChange`.
+    let didChange = PassthroughSubject<Void, Never>()
 
     private weak var owner: Controller?
     private var tabGroupWindowsObservation: NSKeyValueObservation?
@@ -94,6 +112,16 @@ final class TerminalSidebarFolderStore: ObservableObject {
         }
     }
 
+    /// Moves a folder to `index` in registry order. `index` is interpreted after the folder has
+    /// been removed from its current position, and is clamped to the valid range.
+    func move(_ id: UUID, toIndex index: Int) {
+        canonical.mutate { records in
+            guard let from = records.firstIndex(where: { $0.id == id }) else { return }
+            let record = records.remove(at: from)
+            records.insert(record, at: min(max(index, 0), records.count))
+        }
+    }
+
     func setCollapsed(_ id: UUID, _ collapsed: Bool) {
         canonical.mutate { records in
             guard let index = records.firstIndex(where: { $0.id == id }) else { return }
@@ -108,16 +136,56 @@ final class TerminalSidebarFolderStore: ObservableObject {
         records = seedRecords
     }
 
+    /// The tab group `tabGroupWindowsObservation` is currently attached to.
+    private weak var observedTabGroup: NSWindowTabGroup?
+
     /// Starts this store's own KVO observation of the host window's tab group membership, so a
     /// window that joins/leaves a tab group re-resolves `canonical` and re-broadcasts. This is
     /// deliberately independent of `TerminalController.relabelTabs()`/`tabWindowsHash`, which is
     /// an unrelated tab-keyboard-shortcut-relabeling mechanism.
     func startObservingTabGroup() {
-        tabGroupWindowsObservation?.invalidate()
-        guard let tabGroup = owner?.window?.tabGroup else { return }
+        reconcileWithTabGroup()
+    }
 
-        tabGroupWindowsObservation = tabGroup.observe(\.windows, options: [.new]) { [weak self] _, _ in
-            self?.canonical.broadcast()
+    /// Makes sure this store is attached to its window's *current* tab group, and that every
+    /// store in that group holds the same registry.
+    ///
+    /// A window's `tabGroup` object is not stable: a new tab's window starts out in a group of
+    /// its own (or none) and only later joins its parent's group, and removing/re-adding a
+    /// window (tab reordering) moves it through a fresh group too. Observing the group once at
+    /// creation therefore watched the wrong group forever, so a new tab's store was never
+    /// synced and its sidebar showed no folders at all. Callers invoke this whenever the group
+    /// may have changed (the sidebar model does so on every refresh); it's cheap when nothing
+    /// changed.
+    ///
+    /// Merging is an ordered union by folder id (canonical store's order first), so a freshly
+    /// created store holding `[]` can never wipe out the group's folders, whichever window
+    /// happens to be first in the group.
+    func reconcileWithTabGroup() {
+        let tabGroup = owner?.window?.tabGroup
+        if tabGroup !== observedTabGroup {
+            tabGroupWindowsObservation?.invalidate()
+            tabGroupWindowsObservation = nil
+            observedTabGroup = tabGroup
+            if let tabGroup {
+                tabGroupWindowsObservation = tabGroup.observe(\.windows, options: [.new]) { [weak self] _, _ in
+                    self?.reconcileWithTabGroup()
+                }
+            }
+        }
+
+        guard let tabGroup else { return }
+        let stores = [canonical] + tabGroup.windows.compactMap { ($0.windowController as? Controller)?.folderStore }
+        var merged: [FolderRecord] = []
+        var seen: Set<UUID> = []
+        for store in stores {
+            for record in store.records where !seen.contains(record.id) {
+                seen.insert(record.id)
+                merged.append(record)
+            }
+        }
+        for store in stores where store.records != merged {
+            store.records = merged
         }
     }
 
@@ -126,5 +194,6 @@ final class TerminalSidebarFolderStore: ObservableObject {
     func invalidate() {
         tabGroupWindowsObservation?.invalidate()
         tabGroupWindowsObservation = nil
+        observedTabGroup = nil
     }
 }

@@ -66,6 +66,17 @@ struct TerminalSidebarFolderStoreTests {
         #expect(controller.folderStore.records.map(\.id) == [a])
     }
 
+    @Test func moveReordersFolders() {
+        let controller = FakeController()
+        let a = controller.folderStore.createFolder()
+        let b = controller.folderStore.createFolder()
+        let c = controller.folderStore.createFolder()
+        controller.folderStore.move(c, toIndex: 0)
+        #expect(controller.folderStore.records.map(\.id) == [c, a, b])
+        controller.folderStore.move(c, toIndex: 99)
+        #expect(controller.folderStore.records.map(\.id) == [a, b, c])
+    }
+
     @Test func seedReplacesRecordsDirectly() {
         let controller = FakeController()
         controller.folderStore.createFolder()

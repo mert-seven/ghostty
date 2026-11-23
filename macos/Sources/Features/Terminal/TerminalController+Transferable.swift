@@ -1,37 +1,12 @@
 #if canImport(AppKit)
 import AppKit
 #endif
-import CoreTransferable
 import UniformTypeIdentifiers
 
-/// Conformance to `Transferable` enables drag-and-drop of tabs in the terminal sidebar (see
-/// `TerminalSidebarRow.swift`). Mirrors `Ghostty.SurfaceView`'s conformance in
-/// `SurfaceView+Transferable.swift`.
-extension TerminalController: Transferable {
-    static var transferRepresentation: some TransferRepresentation {
-        DataRepresentation(contentType: .ghosttyTerminalTabId) { controller in
-            withUnsafeBytes(of: controller.id.uuid) { Data($0) }
-        } importing: { data in
-            guard data.count == 16 else {
-                throw TransferError.invalidData
-            }
-
-            let uuid = data.withUnsafeBytes {
-                $0.load(as: UUID.self)
-            }
-
-            guard let imported = await Self.find(uuid: uuid) else {
-                throw TransferError.invalidData
-            }
-
-            return imported
-        }
-    }
-
-    enum TransferError: Error {
-        case invalidData
-    }
-
+/// Identity helpers for dragging tabs within the terminal sidebar (see
+/// `TerminalSidebarOutlineView`). The sidebar writes a tab's `id` UUID bytes to the pasteboard
+/// under `ghosttyTerminalTabId` and looks the controller back up on drop.
+extension TerminalController {
     @MainActor
     static func find(uuid: UUID) -> Self? {
         TerminalController.all.first { $0.id == uuid } as? Self

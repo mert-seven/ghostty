@@ -16,6 +16,19 @@
 - Q: Can a folder contain another folder? → A: No — one level deep only; tabs keep showing their existing pane children beneath them, unchanged.
 - Q: Should the reported color-swatch left-alignment issue be fixed as part of this feature? → A: No — dropped from scope. `TerminalSidebarRowView`'s swatch slot is already gated by a stable, fixed-width layout for tab rows, and no bug matching the report was found by inspection; revisit later with a screenshot if it recurs.
 
+### Session 2026-11-23 (rework after hands-on use)
+
+Hands-on use showed the v1 build didn't behave like a folder tree: split ("side-by-side") tabs rendered as expandable rows and looked like the only working "folders", and click-hold-drag in the SwiftUI `List` was unreliable. Decisions:
+
+- Q: How should split panes appear? → A: Not at all as rows. One row per tab; a split tab shows a small split icon. Only real folders have a disclosure arrow. (Supersedes the "tabs still show pane children beneath them" wording in FR-011 and the Assumptions.)
+- Q: Nesting? → A: Still one level only.
+- Q: Clicking a folder? → A: Expands/collapses in place. Clicking a terminal switches to it.
+- Q: Name of a folder created by dropping one terminal onto another? → A: "Untitled Folder", with inline rename opened immediately (name selected; Esc keeps the default). "+ New Folder" also opens rename immediately.
+- Q: Which drags must work? → A: Reorder terminals (at the root and inside a folder), drag a terminal out of a folder to the root or into another folder, and reorder folders. A folder can't be dropped into a folder. Drags never leave the sidebar (no new window, no split).
+- Q: Where does a new tab (Cmd+T) go? → A: ~~Into the parent tab's folder.~~ **Revised after hands-on testing:** always ungrouped (top level). Tabs enter a folder only when the user drags them there.
+- Q: What happens to a folder whose last terminal is closed or dragged out? → A: It's deleted automatically. A folder that has never had members (made with "+ New Folder") stays until deleted. (Supersedes the first Edge Case below.)
+- Q: Implementation surface? → A: The sidebar list is an AppKit `NSOutlineView` (source-list style) instead of SwiftUI `List`, for native drag, drop lines and retargeting. Tab-group window order is kept in sync with sidebar order so Cmd+1…9 follow what's shown.
+
 ## User Scenarios & Testing *(mandatory)*
 
 ### User Story 1 - Create a folder and drag tabs into it (Priority: P1)
